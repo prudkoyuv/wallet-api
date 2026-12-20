@@ -1,341 +1,351 @@
-# Decisions
+# Решения
 
-Why this project is built the way it is. Each section records the choice
-that was made and the reasoning behind it.
+Почему проект устроен именно так. В каждом разделе зафиксирован выбор и
+обоснование.
 
-## Money type
+## Тип денег
 
-Chosen: `amount` is `NUMERIC(18, 2)` in PostgreSQL/Prisma and exact integer
-cents (`bigint`) in application code (`prisma/schema.prisma`,
-`src/wallet/money.ts`); GraphQL returns amounts as numeric `Float` values.
+Выбрано: `amount` хранится как `NUMERIC(18, 2)` в PostgreSQL/Prisma и как
+точные целые центы (`bigint`) в коде приложения (`prisma/schema.prisma`,
+`src/wallet/money.ts`); GraphQL возвращает суммы как числовые значения
+`Float`.
 
-Binary floating point cannot represent values such as `0.10` or `2500.10`
-exactly, and errors accumulate once balances and monthly totals sum many
-rows. Storing `NUMERIC(18, 2)` lets PostgreSQL and Prisma keep exact
-two-decimal values, and doing arithmetic in integer cents avoids floating
-point math entirely inside the application. The schema also has a
-`CHECK (amount > 0)` constraint. Input is validated to be positive, finite,
-at most two decimal places and at most `1,000,000,000,000.00`; conversion to
-and from cents happens only at the database and GraphQL boundaries.
+Двоичная плавающая точка не может точно представить значения вроде `0.10`
+или `2500.10`, а ошибки накапливаются, когда балансы и месячные итоги
+суммируют много строк. `NUMERIC(18, 2)` позволяет PostgreSQL и Prisma
+хранить точные значения с двумя знаками после запятой, а арифметика в
+целых центах полностью исключает плавающую точку внутри приложения. В
+схеме также есть ограничение `CHECK (amount > 0)`. Входные суммы
+проверяются на положительность, конечность, не более двух знаков после
+запятой и максимум `1 000 000 000 000.00`; преобразование в центы и
+обратно происходит только на границе с базой данных и GraphQL.
 
-With the other option, `Float` / `DOUBLE PRECISION`, the README output could
-show binary rounding artefacts such as `5723.679999999999` or
-`2500.4000000000005` instead of `5723.68` and `2500.4`, and comparisons such
-as "available >= amount" become fragile. Storing integer cents would be
-equally exact internally but would expose cents as the API unit, which does
-not match the requested output values; strings would change the numeric
-GraphQL shape. If the product later needs more than two decimal places or
-sub-cent accounting, the schema precision and the cents helper would need to
-change together.
+При другом варианте, `Float` / `DOUBLE PRECISION`, в выводе README могли
+бы появиться артефакты двоичного округления, например
+`5723.679999999999` или `2500.4000000000005` вместо `5723.68` и `2500.4`,
+а сравнения вида «available >= amount» стали бы ненадёжными. Хранение
+целых центов было бы таким же точным внутри, но API отдавал бы центы, что
+не соответствует требуемым значениям; строки изменили бы числовой формат
+GraphQL. Если позже понадобится больше двух знаков после запятой или
+учёт долей цента, точность схемы и помощник для центов нужно будет
+менять вместе.
 
-## Primary keys and seed data
+## Первичные ключи и тестовые данные
 
-Chosen: `SERIAL` integer ids are kept, and migration
-`prisma/migrations/20261220000000_wallet_hardening/migration.sql` advances
-all sequences to the current maximum id.
+Выбрано: целочисленные `SERIAL` id сохранены, а миграция
+`prisma/migrations/20261220000000_wallet_hardening/migration.sql`
+продвигает все последовательности до текущего максимального id.
 
-The seed data inserts users, accounts and transactions with explicit ids
-(up to user 10, account 1001 and transaction 70). Explicit ids do not advance
-a `SERIAL` sequence, so the sequences still start at 1. Without a fix, the
-next transaction insert would try id 1 and immediately collide with seed
-transaction 1; the next user would collide with user 1, and account inserts
-would collide once the sequence reached id 101.
+Тестовые данные вставляют пользователей, счета и транзакции с явными id
+(до пользователя 10, счёта 1001 и транзакции 70). Явные id не продвигают
+последовательность `SERIAL`, поэтому последовательности всё ещё
+начинаются с 1. Без исправления следующая вставка транзакции попыталась
+бы взять id 1 и сразу столкнулась бы с тестовой транзакцией 1; следующий
+пользователь столкнулся бы с пользователем 1, а счета — когда
+последовательность дошла бы до id 101.
 
-The hardening migration calls `setval` on each sequence using the table's
-maximum id. The next generated ids are therefore 11 for users, 1002 for
-accounts and 71 for transactions. This was checked against a fresh database:
-the first deposit after the seed received transaction id 71, followed by
-72 and 73 for the next mutations. Replacing `SERIAL` with UUIDs or identity
-columns would also avoid the problem, but would require changing every
-foreign key and the seed data; aligning the existing sequences is a small,
-local migration.
+Миграция вызывает `setval` для каждой последовательности, используя
+максимальный id в таблице. Поэтому следующие сгенерированные id: 11 для
+пользователей, 1002 для счетов и 71 для транзакций. Это проверено на
+чистой базе: первое пополнение после тестовых данных получило id
+транзакции 71, следующие мутации — 72 и 73. Замена `SERIAL` на UUID или
+identity-колонки тоже решила бы проблему, но потребовала бы менять все
+внешние ключи и тестовые данные; выравнивание существующих
+последовательностей — небольшая локальная миграция.
 
-## Balance and available
+## Баланс и доступные средства
 
-Chosen: computed in SQL from the ledger rows in
+Выбрано: расчёт в SQL по строкам журнала в
 `src/wallet/wallet.service.ts`:
 
-- **Balance** = sum of `COMPLETED` incoming amounts minus sum of `COMPLETED`
-  outgoing amounts for the account. `FAILED` and `HELD` transactions do not
-  contribute. Completed child transactions (captures, refunds, reversals)
-  count directly because they are completed rows themselves.
-- **Available** = balance minus the sum of open outgoing `HELD` amounts. An
-  outgoing `HELD` row is open unless it has a child transaction whose status
-  is `COMPLETED` or `FAILED`. Incoming `HELD` rows never increase available
-  funds, and an outgoing `HELD` row that was captured, refunded or failed is
-  not held a second time.
+- **Баланс** = сумма входящих `COMPLETED` минус сумма исходящих
+  `COMPLETED` по счёту. `FAILED` и `HELD` не учитываются. Завершённые
+  дочерние транзакции (списания, возвраты, реверсы) учитываются напрямую,
+  потому что сами являются завершёнными строками.
+- **Доступно** = баланс минус сумма открытых исходящих `HELD`. Исходящая
+  строка `HELD` считается открытой, пока у неё нет дочерней транзакции со
+  статусом `COMPLETED` или `FAILED`. Входящие `HELD` никогда не
+  увеличивают доступные средства, а исходящая `HELD`, которая была
+  списана, возвращена или завершилась ошибкой, не удерживается повторно.
 
-Examples from the seed data:
+Примеры из тестовых данных:
 
-- Alice's account 101 has balance `5723.68`: its completed incoming and
-  outgoing rows, including the completed capture `45.67` (transaction 5,
-  child of hold 4), refunds such as transaction 9, and the completed
-  transfer to Alice's own account 102, are included. Failed transaction 17
-  and held rows such as 22, 23, 25 and 27 are excluded from balance.
-  Transaction 22 is an open outgoing hold of `300.00`, while hold 4, hold 23
-  and hold 25 have children with final statuses (5 and 24 completed, 26
-  failed). Available is therefore `5723.68 - 300.00 = 5423.68`.
-- Bob's account 203 has balance `150.00`, with one open outgoing hold of
-  `33.33` (transaction 56), so available is `116.67`; the failed deposit 57
-  is ignored. Bob's account 201 has balance `620.57` and an open hold of
-  `60.00` (transaction 50), giving available `560.57`.
+- Баланс счёта Alice 101 равен `5723.68`: учитываются завершённые входящие
+  и исходящие строки, включая завершённое списание `45.67` (транзакция 5,
+  дочерняя для заморозки 4), возвраты вроде транзакции 9 и завершённый
+  перевод на собственный счёт Alice 102. Неуспешная транзакция 17 и
+  заморозки 22, 23, 25 и 27 в баланс не входят. Транзакция 22 — открытая
+  исходящая заморозка на `300.00`, а у заморозок 4, 23 и 25 есть дочерние
+  операции с финальным статусом (5 и 24 завершены, 26 завершилась
+  ошибкой). Поэтому доступно: `5723.68 - 300.00 = 5423.68`.
+- Баланс счёта Bob 203 равен `150.00`, есть одна открытая исходящая
+  заморозка на `33.33` (транзакция 56), значит доступно `116.67`;
+  неуспешное пополнение 57 игнорируется. Баланс счёта Bob 201 равен
+  `620.57`, открытая заморозка — `60.00` (транзакция 50), доступно
+  `560.57`.
 
-This keeps the account-level ledger consistent when a hold is later
-captured or released: the hold affects only available while open, and the
-completed child row affects balance once it exists. If the product later
-adds partial captures with remaining open holds, the "open hold" rule would
-need to subtract already-captured amounts instead of treating any completed
-child as closing the hold.
+Так журнал на уровне счёта остаётся согласованным, когда заморозка позже
+списывается или освобождается: пока заморозка открыта, она влияет только
+на доступные средства, а завершённая дочерняя строка влияет на баланс,
+как только появляется. Если позже появятся частичные списания с
+оставшейся открытой заморозкой, правило «открытой заморозки» нужно будет
+изменить: вычитать уже списанную часть, а не считать любую завершённую
+дочернюю операцию закрытием всей заморозки.
 
-## Monthly stats
+## Месячная статистика
 
-Chosen: calendar months are cut in UTC, and stats are computed by an SQL
-aggregate in `src/wallet/wallet.service.ts`.
+Выбрано: календарные месяцы считаются по UTC, статистика вычисляется
+SQL-агрегатом в `src/wallet/wallet.service.ts`.
 
-- **Time zone:** `to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM')` groups
-  by UTC calendar months. Seed rows around boundaries demonstrate this:
-  `2026-01-31 23:30-05` (transaction 11) is February in UTC;
-  `2026-03-01 01:00+03` (transaction 21) is February in UTC;
-  `2026-02-28 23:59:59.999-08` (transaction 45) is March in UTC; and
-  `2025-12-31 23:00-02` (transaction 58) is January 2026 in UTC.
-- **What counts:** only `COMPLETED` rows belonging to the user's accounts.
-  Deposits and withdrawals are external transactions and count. Transfers
-  between two accounts belonging to the same user are excluded from income,
-  expense and count (for example Alice's transactions 6 and 31, and Bob's
-  54 and 55).
-- **Reversals:** a completed child whose direction is the opposite of its
-  parent is treated as a reversal rather than as fresh income or expense.
-  An inbound refund reduces `expense` (for example transaction 9 reduces
-  Alice's January expense by `50.00`, and Alice's February refunds
-  transactions 13 and 21 reduce that month's expense by `49.99` and
-  `100.00`). An outbound reversal reduces `income`. A chained pair of
-  reversals can therefore produce negative totals, as with Bob's April rows:
-  transaction 52 is an inbound reversal (`expense -= 400.00`) and its child
-  53 is an outbound reversal (`income -= 400.00`).
-- **Currencies:** rows are grouped by month and currency, so a user with
-  USD and EUR accounts gets separate rows for the same month. I added a
-  `currency` field to `MonthlyStats`, while keeping the requested `month`,
-  `income`, `expense` and `count` fields unchanged. The required README
-  query does not select `currency`, so it shows repeated month labels for
-  Alice and Bob; selecting `currency` distinguishes them. Summing different
-  currencies would be meaningless without exchange rates, which are not part
-  of this task.
-- **Count:** `count` is the number of included external `COMPLETED`
-  transactions in that month and currency, including reversal rows.
+- **Часовой пояс:** `to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM')`
+  группирует по календарным месяцам UTC. Тестовые строки на границах
+  показывают это: `2026-01-31 23:30-05` (транзакция 11) попадает в
+  февраль по UTC; `2026-03-01 01:00+03` (транзакция 21) — в февраль по
+  UTC; `2026-02-28 23:59:59.999-08` (транзакция 45) — в март по UTC; а
+  `2025-12-31 23:00-02` (транзакция 58) — в январь 2026 по UTC.
+- **Что учитывается:** только `COMPLETED`-строки по счетам пользователя.
+  Пополнения и списания — внешние операции, они учитываются. Переводы
+  между двумя счетами одного пользователя исключаются из `income`,
+  `expense` и `count` (например, транзакции Alice 6 и 31, а также Bob 54
+  и 55).
+- **Реверсы:** завершённая дочерняя операция, направление которой
+  противоположно родительской, считается реверсом, а не новым доходом или
+  расходом. Входящий возврат уменьшает `expense` (например, транзакция 9
+  уменьшает январский расход Alice на `50.00`, а февральские возвраты
+  Alice — транзакции 13 и 21 — уменьшают расход месяца на `49.99` и
+  `100.00`). Исходящий реверс уменьшает `income`. Поэтому цепочка из двух
+  реверсов может дать отрицательные итоги, как в апрельских строках Bob:
+  транзакция 52 — входящий реверс (`expense -= 400.00`), а её дочерняя
+  транзакция 53 — исходящий реверс (`income -= 400.00`).
+- **Валюты:** строки группируются по месяцу и валюте, поэтому у
+  пользователя со счетами в USD и EUR будут отдельные строки за один и
+  тот же месяц. В `MonthlyStats` добавлено поле `currency`, при этом
+  запрошенные `month`, `income`, `expense` и `count` остались без
+  изменений. Запрос из README не выбирает `currency`, поэтому у Alice и
+  Bob видны повторяющиеся названия месяцев; выбор `currency` различает
+  такие строки. Суммировать разные валюты без курсов бессмысленно, а
+  курсов в задаче нет.
+- **Количество:** `count` — число включённых внешних `COMPLETED`
+  транзакций за этот месяц и валюту, включая строки реверсов.
 
-If the API later needs one row per month regardless of currency, a base
-currency and historical FX rates would be required; without them, separate
-currency rows are the only correct representation.
+Если позже API понадобится одна строка на месяц независимо от валюты,
+потребуются базовая валюта и исторические курсы; без них отдельные строки
+по валютам — единственное корректное представление.
 
-## Mutations and concurrency
+## Мутации и конкурентность
 
-Chosen: every mutation runs in a PostgreSQL transaction and locks rows with
-`SELECT ... FOR UPDATE` in `src/wallet/wallet.service.ts`.
+Выбрано: каждая мутация выполняется в транзакции PostgreSQL и блокирует
+строки через `SELECT ... FOR UPDATE` в `src/wallet/wallet.service.ts`.
 
-- `deposit` validates the account id and amount, locks the target account
-  row, and inserts a completed incoming transaction.
-- `withdraw` locks the account row, recomputes balance and open holds inside
-  the transaction, checks `balance - held >= amount`, and inserts a
-  completed outgoing transaction only if the check passes.
-- `transfer` locks both account rows in ascending account id order (the same
-  order for every transfer, regardless of direction), checks that both
-  accounts exist and share a currency, recomputes the source account's
-  available funds after acquiring the locks, and inserts the completed
-  transfer. Locking in a consistent order prevents two opposite-direction
-  transfers from deadlocking each other.
+- `deposit` проверяет id счёта и сумму, блокирует строку целевого счёта и
+  вставляет завершённую входящую транзакцию.
+- `withdraw` блокирует строку счёта, пересчитывает баланс и открытые
+  заморозки внутри транзакции, проверяет `balance - held >= amount` и
+  вставляет завершённую исходящую транзакцию только при успешной проверке.
+- `transfer` блокирует обе строки счетов в порядке возрастания id (одинаково
+  для любого направления перевода), проверяет существование обоих счетов
+  и совпадение валюты, пересчитывает доступные средства исходного счёта
+  после получения блокировок и вставляет завершённый перевод. Единый
+  порядок блокировок не даёт двум встречным переводам заблокировать друг
+  друга.
 
-PostgreSQL row locks are shared by both replicas, so nginx can round-robin
-requests freely. The template's suggested in-process promise chain and
-in-memory balance cache would not be safe here: two replicas have separate
-memory, and nginx's round-robin has no replica affinity, so two concurrent
-withdrawals could each read the old balance and overdraw the account. The
-database transaction also keeps the funds check and insert atomic.
+Блокировки строк PostgreSQL общие для обоих экземпляров приложения,
+поэтому nginx может свободно распределять запросы round-robin. Предложенные
+шаблоном цепочки промисов внутри процесса и кэш баланса в памяти здесь
+небезопасны: у двух экземпляров отдельная память, а у round-robin нет
+привязки к экземпляру, поэтому два параллельных списания могли бы оба
+прочитать старый баланс и увести счёт в минус. Транзакция базы данных
+также делает проверку средств и вставку атомарными.
 
-This was tested by sending 20 concurrent `100.00` withdrawals to Bob's
-account 201 through nginx after adding `75.50` to it (available `636.07`).
-Exactly 6 succeeded (ids 74–79), 14 failed with "Insufficient available
-funds", and the final account state was balance `96.07` and available
-`36.07`, with no overdraft. Invalid inputs (non-positive amounts, more than
-two decimals, same account, cross-currency transfer, missing account) are
-returned as `BAD_REQUEST` GraphQL errors.
+Это проверено 20 параллельными списаниями по `100.00` со счёта Bob 201
+через nginx после пополнения на `75.50` (доступно `636.07`). Ровно 6
+списаний прошли (id 74–79), 14 завершились ошибкой «Insufficient available
+funds», итоговое состояние счёта — баланс `96.07` и доступно `36.07`,
+овердрафта нет. Некорректный ввод (неположительные суммы, больше двух
+знаков после запятой, тот же счёт, перевод между разными валютами,
+несуществующий счёт) возвращается GraphQL-ошибкой `BAD_REQUEST`.
 
-For a much hotter account under heavier contention, a queue or optimistic
-retry scheme could reduce wait time, but row-level locking with a 10-second
-transaction timeout is simple and sufficient at this scale.
+При гораздо большей нагрузке на один счёт очередь или оптимистичные
+повторы могли бы уменьшить время ожидания, но блокировки строк с
+таймаутом транзакции 10 секунд просты и достаточны для этого масштаба.
 
-## Nested data in GraphQL
+## Вложенные данные в GraphQL
 
-Chosen: `getUserSelection` in `src/wallet/selection.ts` inspects the
-`GraphQLResolveInfo` selection set (including aliases, inline fragments and
-named fragments), and `WalletService.getUser` loads only what was selected:
+Выбрано: `getUserSelection` в `src/wallet/selection.ts` анализирует набор
+полей `GraphQLResolveInfo` (включая алиасы, inline-фрагменты и именованные
+фрагменты), а `WalletService.getUser` загружает только запрошенное:
 
-1. one query for the user row,
-2. one SQL aggregate query for accounts, balances and open holds,
-3. one SQL aggregate query for monthly stats (when selected),
-4. one Prisma `findMany` query for transactions (only when `accounts` and
-   `transactions` are both selected).
+1. один запрос строки пользователя,
+2. один SQL-агрегат для счетов, балансов и открытых заморозок,
+3. один SQL-агрегат для месячной статистики (если она запрошена),
+4. один запрос Prisma `findMany` для транзакций (только если выбраны и
+   `accounts`, и `transactions`).
 
-The account balance/hold query and monthly stats query run in parallel.
-Transactions for all selected accounts are fetched in one query and grouped
-in memory, so there is no N+1 query per account or transaction field, and no
-per-field relation resolvers or DataLoader are needed.
+Запросы балансов/заморозок и месячной статистики выполняются параллельно.
+Транзакции по всем выбранным счетам загружаются одним запросом и
+группируются в памяти, поэтому нет N+1 запросов на счёт или поле
+транзакции и не нужны резолверы отдельных полей или DataLoader.
 
-For the README query (with transactions) this is 4 database queries. Without
-the `transactions` selection it is 3 queries; a name-only query is 1 query.
-The 3-query case was confirmed with `PRISMA_LOG_QUERIES=true` on a test
-replica, where the query without transactions added 3 logged queries. The
-template's suggestion to always `include` all incoming and outgoing
-transactions and compute everything in TypeScript was rejected because it
-would fetch the entire transaction history even for a query that only asks
-for a name or monthly stats, and would move money aggregation into
-application memory. SQL aggregates keep the work in the database and remain
-exact; DataLoader would still add per-field round trips for no benefit on a
-single-user query.
+Для запроса из README (с транзакциями) это 4 запроса к базе. Без выбора
+`transactions` — 3 запроса; запрос только с именем — 1 запрос. Вариант с
+3 запросами подтверждён с `PRISMA_LOG_QUERIES=true` на тестовом
+экземпляре: запрос без транзакций добавил 3 записи в лог. Предложение
+шаблона всегда делать `include` всех входящих и исходящих транзакций и
+считать всё в TypeScript отклонено: оно загружало бы всю историю
+транзакций даже для запроса только имени или месячной статистики и
+переносило бы агрегацию денег в память приложения. SQL-агрегаты оставляют
+работу в базе и сохраняют точность; DataLoader всё равно добавлял бы
+отдельные запросы на каждое поле без пользы для запроса одного
+пользователя.
 
-## Database initialization
+## Инициализация базы данных
 
-Chosen: a dedicated `migrate` target in `Dockerfile` and a one-shot
-`migrate` service in `docker-compose.yml` run `npx prisma migrate deploy`
-with `restart: "no"`. It depends on `db` being healthy. Both `app-1` and
-`app-2` depend on `migrate` with condition
-`service_completed_successfully` (and on `db` being healthy), so neither
-application replica starts until all migrations have been applied
-successfully.
+Выбрано: отдельная цель `migrate` в `Dockerfile` и одноразовый сервис
+`migrate` в `docker-compose.yml` запускают `npx prisma migrate deploy` с
+`restart: "no"`. Он зависит от healthy-состояния `db`. И `app-1`, и
+`app-2` зависят от `migrate` с условием
+`service_completed_successfully` (а также от healthy `db`), поэтому ни
+один экземпляр приложения не стартует, пока все миграции не применены
+успешно.
 
-Running migrations inside each application replica at startup, as the
-template suggested, means two replicas start the migration command at the
-same time and both carry the Prisma CLI and migrations in their runtime
-image. With the separate job, there is only one migration container per
-Compose run and it exits after applying migrations; the application images
-contain no Prisma CLI or migration files. On a repeat `docker compose up`
-with an existing volume, `_prisma_migrations` shows the migrations are
-already applied and the job exits successfully again. In a production
-orchestrator, the same idea should be a single migration Job or release
-step, not one migration process per replica; Prisma's migration table and
-database lock serialize concurrent attempts, but a single job keeps the
-result deterministic. This was checked on a fresh volume: the migrate
-container applied all 3 migrations, exited with code 0, and both app
-replicas then became healthy.
+Запуск миграций внутри каждого экземпляра приложения при старте, как
+предлагал шаблон, означал бы, что два экземпляра одновременно запускают
+команду миграции и оба несут Prisma CLI и миграции в runtime-образе. С
+отдельной задачей на один запуск Compose приходится один контейнер
+миграций, который завершается после применения миграций; образы
+приложений не содержат Prisma CLI и файлов миграций. При повторном
+`docker compose up` с существующим томом `_prisma_migrations` показывает,
+что миграции уже применены, и задача снова завершается успешно. В
+production-оркестраторе ту же идею следует реализовать одной Job миграции
+или шагом релиза, а не процессом миграции на каждый экземпляр; таблица
+миграций Prisma и блокировка базы сериализуют одновременные попытки, но
+одна задача делает результат детерминированным. Это проверено на чистом
+томе: контейнер `migrate` применил все 3 миграции, завершился с кодом 0,
+после чего оба экземпляра приложения стали healthy.
 
 ## Dockerfile
 
-Chosen: a multi-stage Node 24 Alpine build in `Dockerfile`:
+Выбрано: многоступенчатая сборка Node 24 Alpine в `Dockerfile`:
 
-- `deps`: installs dependencies with `npm ci --ignore-scripts` (the Prisma
-  client is committed in `src/generated/prisma`, so it is not regenerated
-  during the image build).
-- `build`: compiles NestJS with `nest build`, then removes development
-  dependencies with `npm prune --omit=dev --legacy-peer-deps
-  --ignore-scripts`. `--legacy-peer-deps` is important because otherwise
-  npm keeps optional peer packages such as the Prisma CLI and TypeScript in
-  the production `node_modules` (about 449 MB of `node_modules` instead of
-  about 160 MB).
-- `migrate`: contains the Prisma CLI, `prisma/` schema and migrations, and
-  installs the platform schema-engine binary; it is only used by the
-  one-shot migration service.
-- `production`: starts from `node:24-alpine`, copies only `package.json`,
-  the pruned production `node_modules` and the compiled `dist/`, runs as the
-  non-root `node` user, exposes port `3917`, and starts with
-  `node dist/main.js`.
+- `deps`: устанавливает зависимости через `npm ci --ignore-scripts`
+  (клиент Prisma закоммичен в `src/generated/prisma` и не генерируется
+  заново при сборке образа).
+- `build`: собирает NestJS через `nest build`, затем удаляет
+  dev-зависимости командой `npm prune --omit=dev --legacy-peer-deps
+  --ignore-scripts`. `--legacy-peer-deps` важен: иначе npm оставляет в
+  production `node_modules` необязательные peer-пакеты вроде Prisma CLI и
+  TypeScript (около 449 МБ `node_modules` вместо примерно 160 МБ).
+- `migrate`: содержит Prisma CLI, схему и миграции из `prisma/`, а также
+  устанавливает бинарник schema-engine для платформы; используется только
+  одноразовым сервисом миграций.
+- `production`: стартует с `node:24-alpine`, копирует только
+  `package.json`, очищенные production `node_modules` и собранный `dist/`,
+  работает от непривилегированного пользователя `node`, открывает порт
+  `3917` и запускается через `node dist/main.js`.
 
-The final application image therefore contains the Node runtime, production
-dependencies (`@nestjs`, Apollo, Prisma client runtime, `pg`, GraphQL and
-their runtime dependencies) and compiled JavaScript. It excludes TypeScript
-sources, tests, Jest, ESLint, the Nest CLI, Prisma CLI/engines, migrations
-and the template files. Measured on this machine on 2026-12-20,
-`wallet-app:local` is 439,118,794 bytes (about 419 MiB) uncompressed. A
-container starts listening in about 1.4 seconds and becomes healthy in about
-2.2 seconds; each replica uses roughly 63 MiB of memory at idle. The separate
-`migrate` image is about 971 MB because it carries the Prisma CLI and schema
-engine, but it is a short-lived job and is not part of the application image.
-The single-stage template image would have included the full toolchain and
-migrations in both long-running replicas, run as root, and required much more
-disk and cold-start time.
+Итоговый образ приложения содержит runtime Node, production-зависимости
+(`@nestjs`, Apollo, runtime клиента Prisma, `pg`, GraphQL и их runtime-
+зависимости) и скомпилированный JavaScript. В него не входят исходники
+TypeScript, тесты, Jest, ESLint, Nest CLI, Prisma CLI/движки, миграции и
+файлы шаблона. Измерено на этой машине 20.12.2026: `wallet-app:local`
+занимает 439 118 794 байт (около 419 МиБ) без сжатия. Контейнер начинает
+слушать примерно через 1,4 секунды и становится healthy примерно через
+2,2 секунды; каждый экземпляр в простое использует около 63 МиБ памяти.
+Отдельный образ `migrate` занимает около 971 МБ, потому что несёт Prisma
+CLI и schema engine, но это короткоживущая задача, а не часть образа
+приложения. Одноступенчатый образ из шаблона включал бы весь инструментарий
+и миграции в оба долгоживущих экземпляра, работал бы от root и требовал бы
+заметно больше диска и времени на холодный старт.
 
-## Template conventions
+## Соглашения шаблона
 
-Chosen: kept the NestJS bootstrap conventions, the tests-directory layout,
-Prisma migration practice and the healthcheck prime interval; removed or
-changed the stale and conflicting conventions in `.claude/skills/` and
-rewrote `AGENTS.md` accordingly.
+Выбрано: сохранены соглашения bootstrap NestJS, структура тестов в
+отдельной папке, практика миграций Prisma и простое число 17 секунд для
+healthcheck; устаревшие и конфликтующие соглашения из `.claude/skills/`
+удалены или изменены, а `AGENTS.md` переписан соответствующим образом.
 
-Kept:
+Сохранено:
 
-- HTTP port default `3917`, `enableShutdownHooks()`, and the startup URL log
-  from the NestJS skill.
-- Specs live only under `tests/`, with Jest `rootDir: "."` and
-  `roots: ["<rootDir>/tests"]`; the template had no Jest setup, so
-  `jest`, `ts-jest` and `@types/jest` plus the ESM configuration were added.
-- Prisma migrations stay under `prisma/migrations`; applied migrations were
-  not edited, and the hardening change was added as a new migration. The
-  generated client in `src/generated/prisma` is committed as the Prisma skill
-  requires.
-- Healthchecks use the prime `17s` interval idea; in Compose this is
-  `interval: 17s`, with `start_interval: 2s` and `start_period: 10s` added so
-  local startup is still fast.
-- Commit subject/trailer conventions and the `README.md` / `DECISIONS.md`
-  structure.
+- Порт HTTP по умолчанию `3917`, `enableShutdownHooks()` и лог URL при
+  старте из соглашения NestJS.
+- Тесты лежат только в `tests/`, с Jest `rootDir: "."` и
+  `roots: ["<rootDir>/tests"]`; в шаблоне не было настройки Jest, поэтому
+  добавлены `jest`, `ts-jest`, `@types/jest` и ESM-конфигурация.
+- Миграции Prisma остаются в `prisma/migrations`; применённые миграции не
+  редактировались, изменение схемы добавлено новой миграцией. Клиент,
+  сгенерированный в `src/generated/prisma`, закоммичен, как требует
+  соглашение Prisma.
+- В healthcheck сохранена идея простого интервала `17s`; в Compose это
+  `interval: 17s`, плюс `start_interval: 2s` и `start_period: 10s`, чтобы
+  локальный старт оставался быстрым.
+- Соглашения по заголовку коммита и трейлеру, а также структура
+  `README.md` / `DECISIONS.md`.
 
-Changed or removed, and why:
+Изменено или удалено и почему:
 
-- `architecture`: rejected the monorepo microservices and CQRS structure. A
-  single wallet service with four resolvers does not need three deployable
-  apps, TCP message contracts and a handler file per operation; that would add
-  network failure modes and boilerplate without a requirement for it.
-- `wallet`: replaced `number`/`Float` math with `NUMERIC(18, 2)` and integer
-  cents; replaced in-process promise-chain locks, replica affinity and the
-  in-memory balance cache with PostgreSQL row locks and no cache. The template
-  assumptions are false for two replicas behind round-robin nginx and would
-  allow double spending and stale balances.
-- `nestjs-graphql`: removed the nonexistent/unnecessary
-  `numberScalarMode: 'integer'` configuration and plain `@Field()`
-  declarations; fields have explicit GraphQL types (`Float` for money, `Int`
-  for ids/counts). Replaced eager `include` of every transaction with the
-  selection-aware SQL aggregate loading described above; kept no DataLoader
-  and no per-field relation resolvers.
-- `docker`: rejected the single-stage image, installing `make` in the image,
-  and running `prisma migrate deploy` inside every app replica. The image now
-  has separate migration and production stages, Compose has a one-shot
-  migration service, and `make` is only host operational tooling.
-- `decisions`: the template wording was updated to record the actual choices
-  and reasoning above instead of leaving unanswerable owner blocks.
-- Removed `.claude/skills` after extracting what was useful, because several
-  files instructed behavior that is wrong for this deployment (unsafe locks,
-  Float money, single-stage Docker, eager loading). Removed the committed
-  `.DS_Store` artifact as well.
+- `architecture`: отклонена структура monorepo с микросервисами и CQRS.
+  Одному сервису кошелька с четырьмя резолверами не нужны три
+  развёртываемых приложения, TCP-контракты сообщений и отдельный файл
+  обработчика на каждую операцию; это добавило бы сетевые отказы и
+  boilerplate без требования.
+- `wallet`: арифметика `number`/`Float` заменена на `NUMERIC(18, 2)` и
+  целые центы; блокировки через цепочки промисов, привязка к экземпляру и
+  кэш баланса в памяти заменены блокировками строк PostgreSQL и отказом
+  от кэша. Допущения шаблона неверны для двух экземпляров за
+  round-robin nginx и допускали бы двойное списание и устаревшие балансы.
+- `nestjs-graphql`: удалена несуществующая/ненужная настройка
+  `numberScalarMode: 'integer'` и объявления с простым `@Field()`; у
+  полей явные GraphQL-типы (`Float` для денег, `Int` для id и количества).
+  Жадный `include` всех транзакций заменён загрузкой через
+  SQL-агрегаты с учётом выбранных полей, как описано выше; DataLoader и
+  резолверы отдельных полей не используются.
+- `docker`: отклонены одноступенчатый образ, установка `make` в образ и
+  запуск `prisma migrate deploy` внутри каждого экземпляра приложения.
+  Теперь есть отдельные стадии миграций и production, в Compose —
+  одноразовый сервис миграций, а `make` остаётся только инструментом
+  хоста.
+- `decisions`: формулировки шаблона обновлены, чтобы фиксировать
+  реальные решения и обоснования выше, а не оставлять блоки без ответа.
+- `.claude/skills` удалена после извлечения полезного, потому что
+  несколько файлов предписывали неверное для этого развёртывания
+  поведение (небезопасные блокировки, Float для денег, одноступенчатый
+  Docker, жадная загрузка). Закоммиченный артефакт `.DS_Store` также
+  удалён.
 
-## What I delegated
+## Что я делегировал
 
-Chosen: the assignment requirements fixed the API shape, the two-replica
-deployment, the exact query to run and the required deliverables. I
-delegated the implementation and drafting work to an AI coding assistant
-(OpenCode) at my explicit request; the assistant wrote the NestJS/GraphQL
-code, Prisma migration, Docker/Compose/nginx setup, Jest tests and the first
-draft of this document and `README.md`.
+Выбрано: требования задания зафиксировали форму API, развёртывание с
+двумя экземплярами, точный запрос и обязательные результаты. Реализацию и
+подготовку текстов я делегировал AI-ассистенту для программирования
+(OpenCode) по моему явному запросу; ассистент написал код
+NestJS/GraphQL, миграцию Prisma, настройку Docker/Compose/nginx, тесты Jest
+и первый вариант этого документа и `README.md`.
 
-How the result was checked:
+Как проверялся результат:
 
-- `npm run lint`, `npm test` (2 suites, 9 tests) and `npm run build` pass.
-- A fresh `docker compose down -v && docker compose up --build -d` applies all
-  3 migrations in the one-shot container, leaves `migrate` exited 0, starts
-  `app-1` and `app-2` healthy, and puts nginx on port 3000.
-- The required `user` queries for Alice, Bob and Charlie were run through
-  nginx against the fresh seeded database; the JSON responses are saved in
-  `README.md`. The balances and monthly totals were checked against the seed
-  rows, including the timezone-boundary timestamps, holds with completed or
-  failed children, refunds and cross-currency accounts.
-- Mutations were tested for successful deposit, withdrawal and transfer
-  (ids 71, 72 and 73), and for validation failures: non-positive amount,
-  more than two decimal places, insufficient funds, same-account transfer,
-  cross-currency transfer and missing account.
-- A concurrency check of 20 parallel withdrawals through nginx produced 6
-  successes and no overdraft, as described above.
-- Query counts were checked with `PRISMA_LOG_QUERIES=true`; the query without
-  transactions issued 3 database queries.
-- Image size and startup time were measured with `docker image inspect` and
-  container timestamps.
+- `npm run lint`, `npm test` (2 набора, 9 тестов) и `npm run build`
+  проходят.
+- Чистый `docker compose down -v && docker compose up --build -d`
+  применяет все 3 миграции в одноразовом контейнере, оставляет `migrate`
+  с кодом выхода 0, запускает `app-1` и `app-2` в состоянии healthy и
+  поднимает nginx на порту 3000.
+- Обязательные запросы `user` для Alice, Bob и Charlie выполнены через
+  nginx на чистой базе с тестовыми данными; JSON-ответы сохранены в
+  `README.md`. Балансы и месячные итоги сверены со строками тестовых
+  данных, включая граничные часовые пояса, заморозки с завершёнными или
+  неуспешными дочерними операциями, возвраты и счета в разных валютах.
+- Мутации проверены для успешных пополнения, списания и перевода (id 71,
+  72 и 73), а также для ошибок валидации: неположительная сумма, больше
+  двух знаков после запятой, недостаточно средств, перевод на тот же
+  счёт, перевод между разными валютами и несуществующий счёт.
+- Проверка конкурентности: 20 параллельных списаний через nginx дали 6
+  успешных операций и отсутствие овердрафта, как описано выше.
+- Количество запросов проверено с `PRISMA_LOG_QUERIES=true`; запрос без
+  транзакций выполнил 3 запроса к базе.
+- Размер образа и время старта измерены через `docker image inspect` и
+  временные метки контейнеров.
 
-The owner should still review the finished repository and confirm that using
-an AI assistant for this task is acceptable under the assignment rules; the
-implementation and this record are otherwise reproducible with the commands
-listed above.
+Владельцу проекта всё равно стоит просмотреть итоговый репозиторий и
+подтвердить, что использование AI-ассистента допустимо по правилам
+задания; в остальном реализация и эта запись воспроизводимы командами,
+перечисленными выше.

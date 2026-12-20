@@ -1,50 +1,51 @@
 # Wallet GraphQL API
 
-Backend for a wallet: NestJS, Apollo GraphQL, Prisma and PostgreSQL. Two
-application replicas run behind an nginx round-robin proxy, and a one-shot
-migration service prepares the database before they start.
+Бэкенд кошелька: NestJS, Apollo GraphQL, Prisma и PostgreSQL. Два экземпляра
+приложения работают за nginx с балансировкой round-robin, а одноразовый
+сервис миграций подготавливает базу данных перед их запуском.
 
-## Quick start
+## Быстрый запуск
 
-Requirements: Docker Engine with Docker Compose v2 or newer. `make` is
-optional.
+Требуется Docker Engine с Docker Compose v2 или новее. `make`
+необязателен. Пошаговый план запуска и проверки — в
+[`RUNBOOK.md`](RUNBOOK.md).
 
-### With `make`
-
-```bash
-make up                    # build and run in the foreground
-make up background=yes     # build and run detached
-make down                  # remove containers, volumes and local images
-```
-
-### With Docker Compose
+### Через `make`
 
 ```bash
-docker compose up --build        # foreground
-docker compose up --build -d     # detached
-docker compose down -v           # stop and remove the database volume
+make up                    # сборка и запуск на переднем плане
+make up background=yes     # сборка и запуск в фоне
+make down                  # удалить контейнеры, тома и локальные образы
 ```
 
-Once the containers are healthy:
+### Через Docker Compose
 
-- GraphQL endpoint: <http://localhost:3000/graphql> (HTTP `POST`)
-- Health endpoint: <http://localhost:3000/health>
+```bash
+docker compose up --build        # на переднем плане
+docker compose up --build -d     # в фоне
+docker compose down -v           # остановить и удалить том базы данных
+```
 
-The Compose stack contains:
+Когда контейнеры станут healthy:
 
-| Service | Purpose |
+- GraphQL: <http://localhost:3000/graphql> (HTTP `POST`)
+- Проверка состояния: <http://localhost:3000/health>
+
+В Compose-стек входят:
+
+| Сервис | Назначение |
 | --- | --- |
-| `db` | PostgreSQL 19 with a persistent named volume |
-| `migrate` | One-shot image that runs `prisma migrate deploy` and exits |
-| `app-1`, `app-2` | Two identical NestJS replicas listening on port `3917` |
-| `nginx` | Listens on host port `3000` and round-robins to both app replicas on port `3917` |
+| `db` | PostgreSQL 19 с постоянным именованным томом |
+| `migrate` | Одноразовый образ, выполняет `prisma migrate deploy` и завершается |
+| `app-1`, `app-2` | Два одинаковых экземпляра NestJS, слушают порт `3917` |
+| `nginx` | Слушает порт `3000` на хосте и распределяет запросы между экземплярами на порту `3917` |
 
-Both app replicas wait for `migrate` to exit successfully; nginx starts after
-both replicas are healthy.
+Оба экземпляра приложения ждут успешного завершения `migrate`; nginx
+запускается после того, как оба экземпляра станут healthy.
 
-## Local development
+## Локальная разработка
 
-Node.js 24 and a reachable PostgreSQL database are required.
+Нужны Node.js 24 и доступная база PostgreSQL.
 
 ```bash
 cp .env.example .env
@@ -53,7 +54,7 @@ npx prisma migrate deploy
 npm run start:dev
 ```
 
-Checks:
+Проверки:
 
 ```bash
 npm run lint
@@ -61,13 +62,13 @@ npm test
 npm run build
 ```
 
-The Prisma client is generated into `src/generated/prisma` and committed
-with the schema and migrations. `npm run start:prod` runs the compiled
-`dist/main.js` on port `3917` by default.
+Клиент Prisma генерируется в `src/generated/prisma` и коммитится вместе
+со схемой и миграциями. `npm run start:prod` запускает собранный
+`dist/main.js` на порту `3917` по умолчанию.
 
 ## GraphQL API
 
-### User query
+### Запрос пользователя
 
 ```graphql
 query {
@@ -92,17 +93,18 @@ query {
 }
 ```
 
-`user` returns `null` when no user has that name. Accounts are ordered by
-account id and transactions are ordered newest first (`createdAt` descending,
-then `id` descending). Transactions include every status (`HELD`, `COMPLETED`
-and `FAILED`); only the balance rules exclude non-completed rows.
+`user` возвращает `null`, если пользователь с таким именем не найден.
+Аккаунты упорядочены по id, транзакции — от новых к старым (`createdAt`
+по убыванию, затем `id` по убыванию). В транзакциях возвращаются все
+статусы (`HELD`, `COMPLETED` и `FAILED`); только правила расчёта баланса
+исключают незавершённые строки.
 
-`monthlyStats` additionally exposes a `currency` field. The required query
-above still works unchanged; when a user has accounts in more than one
-currency, selecting `currency` distinguishes rows that share the same UTC
-month.
+В `monthlyStats` дополнительно есть поле `currency`. Запрос из задания
+выше работает без изменений; если у пользователя есть счета в нескольких
+валютах, выбор `currency` позволяет различить строки, относящиеся к
+одному и тому же месяцу UTC.
 
-### Mutations
+### Мутации
 
 ```graphql
 mutation Deposit($input: DepositInput!) {
@@ -142,13 +144,13 @@ mutation Transfer($input: TransferInput!) {
 }
 ```
 
-Input types:
+Входные типы:
 
 - `DepositInput!`: `{ accountId: Int!, amount: Float! }`
 - `WithdrawInput!`: `{ accountId: Int!, amount: Float! }`
 - `TransferInput!`: `{ fromAccountId: Int!, toAccountId: Int!, amount: Float! }`
 
-Example request:
+Пример запроса:
 
 ```bash
 curl -s http://localhost:3000/graphql \
@@ -156,24 +158,25 @@ curl -s http://localhost:3000/graphql \
   -d '{"query":"mutation($input: DepositInput!) { deposit(input: $input) { id amount status createdAt accountToId } }","variables":{"input":{"accountId":101,"amount":100.5}}}'
 ```
 
-Mutation rules:
+Правила мутаций:
 
-- `amount` must be a finite positive number with at most two decimal places
-  and at most `1,000,000,000,000.00`.
-- `accountId`, `fromAccountId` and `toAccountId` must be positive 32-bit
-  integers naming existing accounts.
-- A withdrawal or transfer requires sufficient `available` funds.
-- A transfer must use two different accounts with the same currency.
-- Invalid input is returned as a GraphQL error with extension code
+- `amount` — конечное положительное число не более чем с двумя знаками
+  после запятой и не больше `1 000 000 000 000.00`.
+- `accountId`, `fromAccountId` и `toAccountId` — положительные 32-битные
+  целые числа, соответствующие существующим счетам.
+- Для списания и перевода должно хватать `available`.
+- Для перевода нужны два разных счёта в одной валюте.
+- Некорректный ввод возвращается как GraphQL-ошибка с кодом расширения
   `BAD_REQUEST`.
-- New transactions are stored as `COMPLETED` and use the database defaults
-  for `createdAt` and the sequence id.
+- Новые транзакции сохраняются со статусом `COMPLETED`; `createdAt` и id
+  берутся из значений базы данных по умолчанию.
 
-## Query results
+## Результаты запросов
 
-The results below were captured against a fresh seeded database
-(`docker compose down -v && docker compose up --build -d`) through nginx at
-`http://localhost:3000/graphql`, using the `user` query shown above.
+Результаты ниже получены на чистой базе с тестовыми данными
+(`docker compose down -v && docker compose up --build -d`) через nginx по
+адресу `http://localhost:3000/graphql` с помощью запроса `user`,
+показанного выше.
 
 ### Alice
 
@@ -685,37 +688,43 @@ The results below were captured against a fresh seeded database
 }
 ```
 
-## Ledger rules in brief
+## Правила учёта
 
-- **Balance** is the sum of `COMPLETED` incoming amounts minus `COMPLETED`
-  outgoing amounts for the account. `HELD` and `FAILED` rows do not affect
-  it, while completed children (captures, refunds) affect it directly.
-- **Available** is `balance` minus the sum of open outgoing `HELD` amounts.
-  An outgoing hold is closed once it has a child with status `COMPLETED` or
-  `FAILED`. Incoming holds never add to available funds.
-- **Monthly stats** use UTC calendar months (`YYYY-MM`). Only `COMPLETED`
-  external transactions count; transfers between two accounts of the same
-  user are excluded. Deposits and withdrawals are external transactions.
-  Reversals (a child moving money in the opposite direction of its parent)
-  reduce the original category: an inbound refund reduces `expense`, and an
-  outbound reversal reduces `income`. Rows are grouped by month and currency;
-  `count` is the number of external completed transactions included for that
-  month and currency.
-- **Concurrency** is handled in PostgreSQL: mutations run in a transaction,
-  lock the affected account rows with `SELECT ... FOR UPDATE` (transfer locks
-  in ascending account id order), re-check available funds, and insert the
-  transaction before committing.
+- **Баланс** — сумма входящих `COMPLETED` минус сумма исходящих
+  `COMPLETED` по счёту. Строки `HELD` и `FAILED` на него не влияют, а
+  завершённые дочерние операции (списания, возвраты) влияют напрямую.
+- **Доступно** — это `balance` минус сумма открытых исходящих `HELD`.
+  Исходящая заморозка считается закрытой, если у неё есть дочерняя
+  транзакция со статусом `COMPLETED` или `FAILED`. Входящие `HELD` никогда
+  не увеличивают доступные средства.
+- **Месячная статистика** использует календарные месяцы UTC (`YYYY-MM`).
+  Учитываются только внешние `COMPLETED`-транзакции; переводы между двумя
+  счетами одного пользователя исключаются. Пополнения и списания —
+  внешние операции. Реверсы (дочерняя операция в противоположную сторону
+  от родительской) уменьшают исходную категорию: входящий возврат
+  уменьшает `expense`, исходящий реверс уменьшает `income`. Строки
+  группируются по месяцу и валюте; `count` — количество включённых
+  внешних завершённых транзакций за этот месяц и валюту.
+- **Конкурентность** обеспечивается в PostgreSQL: мутации выполняются в
+  транзакции, блокируют строки нужных счетов через `SELECT ... FOR UPDATE`
+  (перевод блокирует счета в порядке возрастания id), повторно проверяют
+  доступные средства и вставляют транзакцию до коммита.
 
-The reasoning behind these rules and the other trade-offs is recorded in
+Обоснование этих правил и остальных решений записано в
 [`DECISIONS.md`](DECISIONS.md).
 
-## Project layout
+## Структура проекта
 
-- `src/wallet/money.ts` — exact decimal/cents conversion and amount validation
-- `src/wallet/wallet.service.ts` — user aggregates, monthly stats and mutations
-- `src/wallet/wallet.resolver.ts`, `wallet.types.ts` — GraphQL schema and resolvers
-- `src/wallet/selection.ts` — selection-aware loading for the `user` query
-- `src/health/health.controller.ts` — `GET /health` database probe
-- `prisma/schema.prisma`, `prisma/migrations/` — schema and migrations
-- `tests/` — Jest unit tests
-- `Dockerfile`, `docker-compose.yml`, `nginx.conf`, `Makefile` — deployment setup
+- `src/wallet/money.ts` — точное преобразование десятичных значений и
+  центов, проверка сумм
+- `src/wallet/wallet.service.ts` — агрегаты пользователя, месячная
+  статистика и мутации
+- `src/wallet/wallet.resolver.ts`, `wallet.types.ts` — GraphQL-схема и
+  резолверы
+- `src/wallet/selection.ts` — загрузка только запрошенных полей для
+  запроса `user`
+- `src/health/health.controller.ts` — проверка базы через `GET /health`
+- `prisma/schema.prisma`, `prisma/migrations/` — схема и миграции
+- `tests/` — модульные тесты Jest
+- `Dockerfile`, `docker-compose.yml`, `nginx.conf`, `Makefile` — настройка
+  развёртывания
