@@ -1,0 +1,14 @@
+.git
+.gitignore
+.dockerignore
+AGENTS.md
+CLAUDE.md
+DECISIONS.md
+README.md
+tests
+node_modules
+dist
+coverage
+.env
+.env.*
+*.log

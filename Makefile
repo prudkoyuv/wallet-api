@@ -8,16 +8,13 @@ eq = $(if $(or $(1),$(2)),$(and $(findstring $(1),$(2)),\
 
 
 
-
 ###########
 # Aliases #
 ###########
 
 down: docker.down
 
-
 up: docker.up
-
 
 
 
@@ -25,7 +22,8 @@ up: docker.up
 # Docker commands #
 ###################
 
-# Stop Docker Compose environment and remove all related containers.
+# Stop Docker Compose environment and remove containers, the local volume and
+# locally built images.
 #
 # Usage:
 #	make docker.down
@@ -34,7 +32,8 @@ docker.down:
 	-docker compose down --rmi=local -v
 
 
-# Run Docker Compose environment.
+# Run Docker Compose environment (database, migrations, two app replicas and
+# nginx). Foreground by default; use background=yes to start detached.
 #
 # Usage:
 #	make docker.up [( [background=no]
@@ -42,13 +41,12 @@ docker.down:
 
 docker.up: docker.down
 	docker compose up --build \
-		$(if $(call eq,$(background),yes),-d,--abort-on-container-exit)
+		$(if $(call eq,$(background),yes),-d,)
 ifeq ($(background),yes)
 ifeq ($(log),yes)
 	docker compose logs -f
 endif
 endif
-
 
 
 
