@@ -30,6 +30,7 @@ interface FundsRow {
 }
 
 interface MonthlyStatsRow {
+  userId: number;
   month: string;
   currency: string;
   income: DecimalInput;
@@ -291,15 +292,32 @@ export class WalletService {
     return value;
   }
 
-  async loadMonthlyStats(userId: number): Promise<MonthlyStatsType[]> {
+  async loadMonthlyStatsByUserIds(
+    userIds: readonly number[],
+  ): Promise<Map<number, MonthlyStatsType[]>> {
+    const uniqueUserIds = [...new Set(userIds)];
+    const statsByUserId = new Map<number, MonthlyStatsType[]>();
+    for (const userId of uniqueUserIds) {
+      statsByUserId.set(userId, []);
+    }
+    if (uniqueUserIds.length === 0) {
+      return statsByUserId;
+    }
+
     // Calendar months are cut in UTC. Internal transfers between the user's
     // own accounts are excluded. A child transaction that moves money in the
     // opposite direction of its parent is treated as a reversal/refund: it
     // reduces the original category (expense for an inbound refund, income for
     // an outbound chargeback/return) instead of inflating the other category.
+    // The requested users are expanded per transaction so a transfer between
+    // two requested users contributes the correct side to each of them.
     const rows = await this.prisma.$queryRaw<MonthlyStatsRow[]>`
-      WITH scoped AS (
+      WITH requested AS (
+        SELECT unnest(ARRAY[${Prisma.join(uniqueUserIds)}]::int[]) AS "user_id"
+      ),
+      scoped AS (
         SELECT
+          r."user_id" AS "user_id",
           t."id",
           t."amount",
           t."parent_id",
@@ -312,22 +330,23 @@ export class WalletService {
           at."currency" AS "to_currency",
           p."account_from" AS "parent_from",
           p."account_to" AS "parent_to"
-        FROM "transactions" t
+        FROM requested r
+        JOIN "transactions" t ON t."status" = 'COMPLETED'
         LEFT JOIN "accounts" af ON af."id" = t."account_from"
         LEFT JOIN "accounts" at ON at."id" = t."account_to"
         LEFT JOIN "transactions" p ON p."id" = t."parent_id"
-        WHERE t."status" = 'COMPLETED'
-          AND (af."user_id" = ${userId} OR at."user_id" = ${userId})
+        WHERE af."user_id" = r."user_id" OR at."user_id" = r."user_id"
       ),
       external AS (
         SELECT
+          s."user_id" AS "user_id",
           to_char(s."created_at" AT TIME ZONE 'UTC', 'YYYY-MM') AS "month",
           CASE
-            WHEN s."to_user_id" = ${userId} THEN s."to_currency"
+            WHEN s."to_user_id" = s."user_id" THEN s."to_currency"
             ELSE s."from_currency"
           END AS "currency",
           CASE
-            WHEN s."to_user_id" = ${userId} THEN 'inflow'
+            WHEN s."to_user_id" = s."user_id" THEN 'inflow'
             ELSE 'outflow'
           END AS "direction",
           COALESCE(
@@ -338,10 +357,11 @@ export class WalletService {
           ) AS "is_reversal",
           s."amount"
         FROM scoped s
-        WHERE s."from_user_id" IS DISTINCT FROM ${userId}
-           OR s."to_user_id" IS DISTINCT FROM ${userId}
+        WHERE s."from_user_id" IS DISTINCT FROM s."user_id"
+           OR s."to_user_id" IS DISTINCT FROM s."user_id"
       )
       SELECT
+        "user_id" AS "userId",
         "month" AS "month",
         "currency" AS "currency",
         COALESCE(SUM(
@@ -360,17 +380,23 @@ export class WalletService {
         ), 0) AS "expense",
         COUNT(*) AS "count"
       FROM external
-      GROUP BY "month", "currency"
-      ORDER BY "month" ASC, "currency" ASC
+      GROUP BY "user_id", "month", "currency"
+      ORDER BY "user_id" ASC, "month" ASC, "currency" ASC
     `;
 
-    return rows.map((row) => ({
-      month: row.month,
-      currency: row.currency,
-      income: centsToNumber(decimalToCents(row.income)),
-      expense: centsToNumber(decimalToCents(row.expense)),
-      count: Number(row.count),
-    }));
+    for (const row of rows) {
+      const stats = statsByUserId.get(row.userId) ?? [];
+      stats.push({
+        month: row.month,
+        currency: row.currency,
+        income: centsToNumber(decimalToCents(row.income)),
+        expense: centsToNumber(decimalToCents(row.expense)),
+        count: Number(row.count),
+      });
+      statsByUserId.set(row.userId, stats);
+    }
+
+    return statsByUserId;
   }
 
   private async lockAccount(

@@ -7,9 +7,10 @@ import {
   type WalletContext,
 } from '../../src/wallet/wallet.loaders.js';
 import type { AccountRecord } from '../../src/wallet/wallet.records.js';
+import { WalletService } from '../../src/wallet/wallet.service.js';
 
 function createContext(prisma: PrismaService): WalletContext {
-  return { loaders: createWalletLoaders(prisma) };
+  return { loaders: createWalletLoaders(new WalletService(prisma)) };
 }
 
 describe('field resolvers', () => {

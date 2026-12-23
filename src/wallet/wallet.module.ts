@@ -6,5 +6,6 @@ import { WalletService } from './wallet.service.js';
 
 @Module({
   providers: [WalletResolver, UserResolver, AccountResolver, WalletService],
+  exports: [WalletService],
 })
 export class WalletModule {}

@@ -1,5 +1,4 @@
 import DataLoader from 'dataloader';
-import { PrismaService } from '../prisma/prisma.service.js';
 import { AccountFunds, AccountRecord } from './wallet.records.js';
 import { WalletService } from './wallet.service.js';
 import { MonthlyStatsType, TransactionType } from './wallet.types.js';
@@ -20,9 +19,7 @@ export interface WalletContext {
  * DataLoader caches results per instance, so loaders must never be shared
  * between requests.
  */
-export function createWalletLoaders(prisma: PrismaService): WalletLoaders {
-  const wallet = new WalletService(prisma);
-
+export function createWalletLoaders(wallet: WalletService): WalletLoaders {
   const accountsByUser = new DataLoader<number, AccountRecord[]>(
     async (userIds) => {
       const accounts = await wallet.findAccountsByUserIds(userIds);
@@ -62,9 +59,8 @@ export function createWalletLoaders(prisma: PrismaService): WalletLoaders {
 
   const monthlyStatsByUser = new DataLoader<number, MonthlyStatsType[]>(
     async (userIds) => {
-      return Promise.all(
-        userIds.map((userId) => wallet.loadMonthlyStats(userId)),
-      );
+      const statsByUserId = await wallet.loadMonthlyStatsByUserIds(userIds);
+      return userIds.map((userId) => statsByUserId.get(userId) ?? []);
     },
   );
 

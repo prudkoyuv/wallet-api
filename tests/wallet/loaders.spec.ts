@@ -1,6 +1,14 @@
 import { describe, expect, it } from '@jest/globals';
 import type { PrismaService } from '../../src/prisma/prisma.service.js';
-import { createWalletLoaders } from '../../src/wallet/wallet.loaders.js';
+import {
+  createWalletLoaders,
+  type WalletLoaders,
+} from '../../src/wallet/wallet.loaders.js';
+import { WalletService } from '../../src/wallet/wallet.service.js';
+
+function createLoaders(prisma: PrismaService): WalletLoaders {
+  return createWalletLoaders(new WalletService(prisma));
+}
 
 describe('wallet DataLoaders', () => {
   it('batches accounts by user, preserves key order and returns empty arrays', async () => {
@@ -18,7 +26,7 @@ describe('wallet DataLoaders', () => {
       },
     } as unknown as PrismaService;
 
-    const loaders = createWalletLoaders(prisma);
+    const loaders = createLoaders(prisma);
     const [user2, user1, user3] = await Promise.all([
       loaders.accountsByUser.load(2),
       loaders.accountsByUser.load(1),
@@ -43,7 +51,7 @@ describe('wallet DataLoaders', () => {
       },
     } as unknown as PrismaService;
 
-    const loaders = createWalletLoaders(prisma);
+    const loaders = createLoaders(prisma);
     const [funds22, funds11, funds22Again] = await Promise.all([
       loaders.accountFunds.load(22),
       loaders.accountFunds.load(11),
@@ -95,7 +103,7 @@ describe('wallet DataLoaders', () => {
       },
     } as unknown as PrismaService;
 
-    const loaders = createWalletLoaders(prisma);
+    const loaders = createLoaders(prisma);
     const [account3, account1, account2] = await Promise.all([
       loaders.transactionsByAccount.load(3),
       loaders.transactionsByAccount.load(1),
@@ -117,17 +125,24 @@ describe('wallet DataLoaders', () => {
     });
   });
 
-  it('returns monthly stats per requested user in key order, including empty results', async () => {
+  it('batches monthly stats for all requested users in one query and preserves key order', async () => {
+    let queryCalls = 0;
     const prisma = {
-      $queryRaw: (_query: TemplateStringsArray, ...values: unknown[]) => {
-        const userId = values[0];
-        if (userId === 2) {
-          return Promise.resolve([]);
-        }
+      $queryRaw: () => {
+        queryCalls += 1;
         return Promise.resolve([
           {
+            userId: 1,
             month: '2026-01',
             currency: 'USD',
+            income: '100.00',
+            expense: '20.00',
+            count: 3,
+          },
+          {
+            userId: 2,
+            month: '2026-02',
+            currency: 'EUR',
             income: '0.00',
             expense: '0.00',
             count: 0,
@@ -136,22 +151,50 @@ describe('wallet DataLoaders', () => {
       },
     } as unknown as PrismaService;
 
-    const loaders = createWalletLoaders(prisma);
-    const [stats2, stats1] = await Promise.all([
+    const loaders = createLoaders(prisma);
+    const [stats3, stats2, stats1, stats2Again] = await Promise.all([
+      loaders.monthlyStatsByUser.load(3),
       loaders.monthlyStatsByUser.load(2),
       loaders.monthlyStatsByUser.load(1),
+      loaders.monthlyStatsByUser.load(2),
     ]);
 
-    expect(stats2).toEqual([]);
+    expect(queryCalls).toBe(1);
+    expect(stats3).toEqual([]);
     expect(stats1).toEqual([
       {
         month: '2026-01',
         currency: 'USD',
+        income: 100,
+        expense: 20,
+        count: 3,
+      },
+    ]);
+    expect(stats2).toEqual([
+      {
+        month: '2026-02',
+        currency: 'EUR',
         income: 0,
         expense: 0,
         count: 0,
       },
     ]);
+    expect(stats2Again).toBe(stats2);
+  });
+
+  it('does not query the database when monthly stats are requested for no users', async () => {
+    let queryCalls = 0;
+    const prisma = {
+      $queryRaw: () => {
+        queryCalls += 1;
+        return Promise.resolve([]);
+      },
+    } as unknown as PrismaService;
+
+    const stats = await new WalletService(prisma).loadMonthlyStatsByUserIds([]);
+
+    expect(stats.size).toBe(0);
+    expect(queryCalls).toBe(0);
   });
 
   it('creates independent loader instances with separate caches per request', async () => {
@@ -164,9 +207,10 @@ describe('wallet DataLoaders', () => {
         },
       },
     } as unknown as PrismaService;
+    const wallet = new WalletService(prisma);
 
-    const firstRequest = createWalletLoaders(prisma);
-    const secondRequest = createWalletLoaders(prisma);
+    const firstRequest = createWalletLoaders(wallet);
+    const secondRequest = createWalletLoaders(wallet);
 
     await firstRequest.accountsByUser.load(1);
     await firstRequest.accountsByUser.load(1);
