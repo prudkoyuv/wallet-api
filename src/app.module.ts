@@ -5,17 +5,24 @@ import { GraphQLModule } from '@nestjs/graphql';
 import { AppResolver } from './app.resolver.js';
 import { HealthController } from './health/health.controller.js';
 import { PrismaModule } from './prisma/prisma.module.js';
+import { PrismaService } from './prisma/prisma.service.js';
+import { createWalletLoaders } from './wallet/wallet.loaders.js';
 import { WalletModule } from './wallet/wallet.module.js';
 
 @Module({
   imports: [
-    GraphQLModule.forRoot<ApolloDriverConfig>({
-      driver: ApolloDriver,
-      autoSchemaFile: true,
-      playground: false,
-      plugins: [ApolloServerPluginLandingPageLocalDefault()],
-    }),
     PrismaModule,
+    GraphQLModule.forRootAsync<ApolloDriverConfig>({
+      driver: ApolloDriver,
+      inject: [PrismaService],
+      useFactory: (prisma: PrismaService) => ({
+        autoSchemaFile: true,
+        playground: false,
+        introspection: process.env.GRAPHQL_INTROSPECTION === 'true',
+        plugins: [ApolloServerPluginLandingPageLocalDefault()],
+        context: () => ({ loaders: createWalletLoaders(prisma) }),
+      }),
+    }),
     WalletModule,
   ],
   controllers: [HealthController],

@@ -717,12 +717,13 @@ curl -s http://localhost:3000/graphql \
 
 - `src/wallet/money.ts` — точное преобразование десятичных значений и
   центов, проверка сумм
-- `src/wallet/wallet.service.ts` — агрегаты пользователя, месячная
-  статистика и мутации
-- `src/wallet/wallet.resolver.ts`, `wallet.types.ts` — GraphQL-схема и
-  резолверы
-- `src/wallet/selection.ts` — загрузка только запрошенных полей для
-  запроса `user`
+- `src/wallet/wallet.service.ts` — запросы пользователя, агрегаты
+  счетов и месячной статистики, транзакции и мутации
+- `src/wallet/wallet.resolver.ts`, `user.resolver.ts`,
+  `account.resolver.ts`, `wallet.types.ts` — GraphQL-схема и резолверы
+  полей
+- `src/wallet/wallet.loaders.ts` — фабрика `DataLoader` на GraphQL-контекст
+  для батчинга и дедупликации загрузки вложенных полей
 - `src/health/health.controller.ts` — проверка базы через `GET /health`
 - `prisma/schema.prisma`, `prisma/migrations/` — схема и миграции
 - `tests/` — модульные тесты Jest

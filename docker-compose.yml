@@ -8,6 +8,7 @@ x-app: &app
   environment:
     DATABASE_URL: postgresql://postgres:postgres@db:5432/postgres
     PORT: 3917
+    GRAPHQL_INTROSPECTION: "true"
   depends_on:
     db:
       condition: service_healthy
@@ -31,6 +32,8 @@ x-app: &app
 services:
   db:
     image: postgres:19
+    ports:
+      - "5433:5432"
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres

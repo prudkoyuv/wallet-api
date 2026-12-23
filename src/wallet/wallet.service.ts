@@ -9,20 +9,17 @@ import {
   InvalidAmountError,
   parseAmountToCents,
 } from './money.js';
-import { UserSelection } from './selection.js';
+import { AccountFunds, AccountRecord, UserRecord } from './wallet.records.js';
 import {
-  AccountType,
   DepositInput,
   MonthlyStatsType,
   TransactionType,
   TransferInput,
-  UserType,
   WithdrawInput,
 } from './wallet.types.js';
 
 interface AccountFundsRow {
   id: number;
-  currency: string;
   balance: DecimalInput;
   held: DecimalInput;
 }
@@ -62,34 +59,111 @@ const MAX_INT32 = 2_147_483_647;
 export class WalletService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async getUser(
-    name: string,
-    selection: UserSelection,
-  ): Promise<UserType | null> {
-    const user = await this.prisma.user.findFirst({
+  async findUser(name: string): Promise<UserRecord | null> {
+    return this.prisma.user.findFirst({
       where: { name },
       orderBy: { id: 'asc' },
       select: { id: true, name: true },
     });
-    if (!user) {
-      return null;
+  }
+
+  async findAccountsByUserIds(
+    userIds: readonly number[],
+  ): Promise<AccountRecord[]> {
+    if (userIds.length === 0) {
+      return [];
+    }
+    return this.prisma.account.findMany({
+      where: { userId: { in: [...userIds] } },
+      orderBy: { id: 'asc' },
+      select: { id: true, userId: true, currency: true },
+    });
+  }
+
+  async loadAccountFunds(
+    accountIds: readonly number[],
+  ): Promise<Map<number, AccountFunds>> {
+    const fundsByAccountId = new Map<number, AccountFunds>();
+    if (accountIds.length === 0) {
+      return fundsByAccountId;
     }
 
-    const [accounts, monthlyStats] = await Promise.all([
-      selection.accounts
-        ? this.loadAccounts(user.id, selection.accountTransactions)
-        : Promise.resolve<AccountType[]>([]),
-      selection.monthlyStats
-        ? this.loadMonthlyStats(user.id)
-        : Promise.resolve<MonthlyStatsType[]>([]),
-    ]);
+    // One aggregate query computes the derived fields for every requested
+    // account. Numeric sums stay exact in PostgreSQL and are converted to
+    // integer cents only in the application layer.
+    const rows = await this.prisma.$queryRaw<AccountFundsRow[]>`
+      SELECT
+        a."id" AS "id",
+        COALESCE(SUM(
+          CASE
+            WHEN t."status" = 'COMPLETED' THEN
+              (CASE WHEN t."account_to" = a."id" THEN t."amount" ELSE 0 END) -
+              (CASE WHEN t."account_from" = a."id" THEN t."amount" ELSE 0 END)
+            ELSE 0
+          END
+        ), 0) AS "balance",
+        COALESCE(SUM(
+          CASE
+            WHEN t."status" = 'HELD'
+              AND t."account_from" = a."id"
+              AND NOT EXISTS (
+                SELECT 1
+                FROM "transactions" c
+                WHERE c."parent_id" = t."id"
+                  AND c."status" IN ('COMPLETED', 'FAILED')
+              )
+            THEN t."amount"
+            ELSE 0
+          END
+        ), 0) AS "held"
+      FROM "accounts" a
+      LEFT JOIN "transactions" t
+        ON t."account_from" = a."id" OR t."account_to" = a."id"
+      WHERE a."id" IN (${Prisma.join([...accountIds])})
+      GROUP BY a."id"
+    `;
 
-    return {
-      id: user.id,
-      name: user.name,
-      accounts,
-      monthlyStats,
-    };
+    for (const row of rows) {
+      fundsByAccountId.set(row.id, {
+        balanceCents: decimalToCents(row.balance),
+        heldCents: decimalToCents(row.held),
+      });
+    }
+    return fundsByAccountId;
+  }
+
+  async loadTransactionsByAccountIds(
+    accountIds: readonly number[],
+  ): Promise<Map<number, TransactionType[]>> {
+    const transactionsByAccount = new Map<number, TransactionType[]>();
+    for (const accountId of accountIds) {
+      transactionsByAccount.set(accountId, []);
+    }
+    if (accountIds.length === 0) {
+      return transactionsByAccount;
+    }
+
+    const transactions = await this.prisma.transaction.findMany({
+      where: {
+        OR: [
+          { accountFromId: { in: [...accountIds] } },
+          { accountToId: { in: [...accountIds] } },
+        ],
+      },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    });
+
+    for (const tx of transactions) {
+      const view = this.toTransactionType(tx);
+      if (tx.accountFromId !== null) {
+        transactionsByAccount.get(tx.accountFromId)?.push(view);
+      }
+      if (tx.accountToId !== null && tx.accountToId !== tx.accountFromId) {
+        transactionsByAccount.get(tx.accountToId)?.push(view);
+      }
+    }
+
+    return transactionsByAccount;
   }
 
   async deposit(input: DepositInput): Promise<TransactionType> {
@@ -217,91 +291,7 @@ export class WalletService {
     return value;
   }
 
-  private async loadAccounts(
-    userId: number,
-    includeTransactions: boolean,
-  ): Promise<AccountType[]> {
-    // One aggregate query computes the derived fields for every account of the
-    // user. Numeric sums stay exact in PostgreSQL and are converted to integer
-    // cents only in the application layer.
-    const rows = await this.prisma.$queryRaw<AccountFundsRow[]>`
-      SELECT
-        a."id" AS "id",
-        a."currency" AS "currency",
-        COALESCE(SUM(
-          CASE
-            WHEN t."status" = 'COMPLETED' THEN
-              (CASE WHEN t."account_to" = a."id" THEN t."amount" ELSE 0 END) -
-              (CASE WHEN t."account_from" = a."id" THEN t."amount" ELSE 0 END)
-            ELSE 0
-          END
-        ), 0) AS "balance",
-        COALESCE(SUM(
-          CASE
-            WHEN t."status" = 'HELD'
-              AND t."account_from" = a."id"
-              AND NOT EXISTS (
-                SELECT 1
-                FROM "transactions" c
-                WHERE c."parent_id" = t."id"
-                  AND c."status" IN ('COMPLETED', 'FAILED')
-              )
-            THEN t."amount"
-            ELSE 0
-          END
-        ), 0) AS "held"
-      FROM "accounts" a
-      LEFT JOIN "transactions" t
-        ON t."account_from" = a."id" OR t."account_to" = a."id"
-      WHERE a."user_id" = ${userId}
-      GROUP BY a."id", a."currency"
-      ORDER BY a."id" ASC
-    `;
-
-    const transactionsByAccount = new Map<number, TransactionType[]>();
-    for (const row of rows) {
-      transactionsByAccount.set(row.id, []);
-    }
-
-    if (includeTransactions) {
-      const accountIds = rows.map((row) => row.id);
-      if (accountIds.length > 0) {
-        const transactions = await this.prisma.transaction.findMany({
-          where: {
-            OR: [
-              { accountFromId: { in: accountIds } },
-              { accountToId: { in: accountIds } },
-            ],
-          },
-          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-        });
-
-        for (const tx of transactions) {
-          const view = this.toTransactionType(tx);
-          if (tx.accountFromId !== null) {
-            transactionsByAccount.get(tx.accountFromId)?.push(view);
-          }
-          if (tx.accountToId !== null && tx.accountToId !== tx.accountFromId) {
-            transactionsByAccount.get(tx.accountToId)?.push(view);
-          }
-        }
-      }
-    }
-
-    return rows.map((row) => {
-      const balanceCents = decimalToCents(row.balance);
-      const heldCents = decimalToCents(row.held);
-      return {
-        id: row.id,
-        currency: row.currency,
-        balance: centsToNumber(balanceCents),
-        available: centsToNumber(balanceCents - heldCents),
-        transactions: transactionsByAccount.get(row.id) ?? [],
-      };
-    });
-  }
-
-  private async loadMonthlyStats(userId: number): Promise<MonthlyStatsType[]> {
+  async loadMonthlyStats(userId: number): Promise<MonthlyStatsType[]> {
     // Calendar months are cut in UTC. Internal transfers between the user's
     // own accounts are excluded. A child transaction that moves money in the
     // opposite direction of its parent is treated as a reversal/refund: it
