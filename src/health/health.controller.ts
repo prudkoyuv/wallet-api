@@ -8,7 +8,7 @@ export class HealthController {
   @Get()
   async check(): Promise<{ status: 'ok' }> {
     try {
-      await this.prisma.$queryRaw`SELECT 1`;
+      await this.prisma.user.count();
       return { status: 'ok' };
     } catch {
       throw new ServiceUnavailableException('Database unavailable');
