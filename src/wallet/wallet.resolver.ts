@@ -1,5 +1,4 @@
 import { Args, Mutation, Query, Resolver } from '@nestjs/graphql';
-import type { UserRecord } from './wallet.records.js';
 import { WalletService } from './wallet.service.js';
 import {
   DepositInput,
@@ -16,8 +15,8 @@ export class WalletResolver {
   @Query(() => UserType, { name: 'user', nullable: true })
   user(
     @Args('name', { type: () => String }) name: string,
-  ): Promise<UserRecord | null> {
-    return this.wallet.findUser(name);
+  ): Promise<UserType | null> {
+    return this.wallet.getUser(name);
   }
 
   @Mutation(() => TransactionType)

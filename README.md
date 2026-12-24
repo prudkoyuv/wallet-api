@@ -719,11 +719,8 @@ curl -s http://localhost:3000/graphql \
   центов, проверка сумм
 - `src/wallet/wallet.service.ts` — запросы пользователя, агрегаты
   счетов и месячной статистики, транзакции и мутации
-- `src/wallet/wallet.resolver.ts`, `user.resolver.ts`,
-  `account.resolver.ts`, `wallet.types.ts` — GraphQL-схема и резолверы
-  полей
-- `src/wallet/wallet.loaders.ts` — фабрика `DataLoader` на GraphQL-контекст
-  для батчинга и дедупликации загрузки вложенных полей
+- `src/wallet/wallet.resolver.ts`, `wallet.types.ts` — GraphQL-резолвер
+  и схема
 - `src/health/health.controller.ts` — проверка базы через `GET /health`
 - `prisma/schema.prisma`, `prisma/migrations/` — схема и миграции
 - `tests/` — модульные тесты Jest
