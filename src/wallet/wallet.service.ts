@@ -24,24 +24,10 @@ import {
 } from './wallet.ledger.js';
 
 const MAX_INT32 = 2_147_483_647;
-const MAX_SERIALIZABLE_ATTEMPTS = 30;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
-
-function isSerializationFailure(error: unknown): boolean {
-  if (
-    error instanceof Prisma.PrismaClientKnownRequestError &&
-    error.code === 'P2034'
-  ) {
-    return true;
-  }
-  if (!isRecord(error) || error.name !== 'DriverAdapterError') {
-    return false;
-  }
-  const cause = error.cause;
-  return isRecord(cause) && cause.kind === 'TransactionWriteConflict';
+interface LockedAccountRow {
+  id: number;
+  currency: string;
 }
 
 @Injectable()
@@ -62,13 +48,7 @@ export class WalletService {
 
     const created = await this.prisma.$transaction(
       async (db) => {
-        const account = await db.account.findUnique({
-          where: { id: accountId },
-          select: { id: true },
-        });
-        if (!account) {
-          throw new BadRequestException(`Account ${accountId} not found`);
-        }
+        await this.lockAccount(db, accountId);
         return this.createTransaction(db, null, accountId, amountCents);
       },
       { maxWait: 10_000, timeout: 10_000 },
@@ -81,18 +61,14 @@ export class WalletService {
     const accountId = this.parseAccountId(input.accountId, 'accountId');
     const amountCents = this.parseAmount(input.amount);
 
-    const created = await this.runSerializable(async (db) => {
-      const account = await db.account.findUnique({
-        where: { id: accountId },
-        select: { id: true },
-      });
-      if (!account) {
-        throw new BadRequestException(`Account ${accountId} not found`);
-      }
-
-      await this.assertAvailableFunds(db, accountId, amountCents);
-      return this.createTransaction(db, accountId, null, amountCents);
-    });
+    const created = await this.prisma.$transaction(
+      async (db) => {
+        await this.lockAccount(db, accountId);
+        await this.assertAvailableFunds(db, accountId, amountCents);
+        return this.createTransaction(db, accountId, null, amountCents);
+      },
+      { maxWait: 10_000, timeout: 10_000 },
+    );
 
     return toTransactionType(created);
   }
@@ -110,35 +86,31 @@ export class WalletService {
     }
     const amountCents = this.parseAmount(input.amount);
 
-    const created = await this.runSerializable(async (db) => {
-      const accounts = await db.account.findMany({
-        where: { id: { in: [fromAccountId, toAccountId] } },
-        select: { id: true, currency: true },
-      });
-      const source = accounts.find((account) => account.id === fromAccountId);
-      const destination = accounts.find(
-        (account) => account.id === toAccountId,
-      );
-      if (!source || !destination) {
-        const missingId = [fromAccountId, toAccountId]
-          .sort((a, b) => a - b)
-          .find((id) => !accounts.some((account) => account.id === id));
-        throw new BadRequestException(`Account ${missingId} not found`);
-      }
-      if (source.currency !== destination.currency) {
-        throw new BadRequestException(
-          'Transfer accounts must use the same currency',
+    const created = await this.prisma.$transaction(
+      async (db) => {
+        const [firstId, secondId] = [fromAccountId, toAccountId].sort(
+          (a, b) => a - b,
         );
-      }
+        const first = await this.lockAccount(db, firstId);
+        const second = await this.lockAccount(db, secondId);
+        const source = fromAccountId === firstId ? first : second;
+        const destination = toAccountId === firstId ? first : second;
+        if (source.currency !== destination.currency) {
+          throw new BadRequestException(
+            'Transfer accounts must use the same currency',
+          );
+        }
 
-      await this.assertAvailableFunds(db, fromAccountId, amountCents);
-      return this.createTransaction(
-        db,
-        fromAccountId,
-        toAccountId,
-        amountCents,
-      );
-    });
+        await this.assertAvailableFunds(db, fromAccountId, amountCents);
+        return this.createTransaction(
+          db,
+          fromAccountId,
+          toAccountId,
+          amountCents,
+        );
+      },
+      { maxWait: 10_000, timeout: 10_000 },
+    );
 
     return toTransactionType(created);
   }
@@ -190,6 +162,23 @@ export class WalletService {
     });
 
     return buildMonthlyStats(userId, transactions);
+  }
+
+  private async lockAccount(
+    db: Prisma.TransactionClient,
+    accountId: number,
+  ): Promise<LockedAccountRow> {
+    const rows = await db.$queryRaw<LockedAccountRow[]>`
+      SELECT "id", "currency"
+      FROM "accounts"
+      WHERE "id" = ${accountId}
+      FOR UPDATE
+    `;
+    const account = rows[0];
+    if (!account) {
+      throw new BadRequestException(`Account ${accountId} not found`);
+    }
+    return account;
   }
 
   private async assertAvailableFunds(
@@ -247,30 +236,6 @@ export class WalletService {
         status: TransactionStatus.COMPLETED,
       },
     });
-  }
-
-  private async runSerializable<T>(
-    fn: (db: Prisma.TransactionClient) => Promise<T>,
-  ): Promise<T> {
-    for (let attempt = 1; ; attempt += 1) {
-      try {
-        return await this.prisma.$transaction(fn, {
-          isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
-          maxWait: 10_000,
-          timeout: 10_000,
-        });
-      } catch (error) {
-        if (
-          !isSerializationFailure(error) ||
-          attempt >= MAX_SERIALIZABLE_ATTEMPTS
-        ) {
-          throw error;
-        }
-        await new Promise((resolve) =>
-          setTimeout(resolve, 5 * attempt + Math.random() * 20),
-        );
-      }
-    }
   }
 
   private parseAmount(amount: number): bigint {

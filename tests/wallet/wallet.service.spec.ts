@@ -299,8 +299,9 @@ describe('WalletService', () => {
     expect(transactionCalls).toBe(0);
   });
 
-  it('completes a withdrawal in a serializable transaction and returns its payload', async () => {
+  it('completes a withdrawal in a locked transaction and returns its payload', async () => {
     let receivedOptions: unknown;
+    let lockCalls = 0;
     const completedAt = new Date('2026-01-15T12:05:00.000Z');
     const aggregates = [
       { _sum: { amount: '100.00' } },
@@ -309,8 +310,9 @@ describe('WalletService', () => {
     ];
     let aggregateCall = 0;
     const db = {
-      account: {
-        findUnique: () => Promise.resolve({ id: 101 }),
+      $queryRaw: () => {
+        lockCalls += 1;
+        return Promise.resolve([{ id: 101, currency: 'USD' }]);
       },
       transaction: {
         aggregate: () => {
@@ -345,11 +347,8 @@ describe('WalletService', () => {
       amount: 10,
     });
 
-    expect(receivedOptions).toEqual({
-      isolationLevel: 'Serializable',
-      maxWait: 10_000,
-      timeout: 10_000,
-    });
+    expect(receivedOptions).toEqual({ maxWait: 10_000, timeout: 10_000 });
+    expect(lockCalls).toBe(1);
     expect(result).toEqual({
       id: 42,
       amount: 10,
@@ -361,21 +360,18 @@ describe('WalletService', () => {
     });
   });
 
-  it('retries a serializable transaction after a write conflict', async () => {
-    const conflict = Object.assign(new Error('TransactionWriteConflict'), {
-      name: 'DriverAdapterError',
-      cause: { kind: 'TransactionWriteConflict' },
-    });
+  it('locks transfer accounts in ascending id order and creates a transaction', async () => {
+    const lockCalls: unknown[][] = [];
     const aggregates = [
       { _sum: { amount: '100.00' } },
       { _sum: { amount: null } },
       { _sum: { amount: null } },
     ];
     let aggregateCall = 0;
-    let transactionCalls = 0;
     const db = {
-      account: {
-        findUnique: () => Promise.resolve({ id: 101 }),
+      $queryRaw: (_query: unknown, ...values: unknown[]) => {
+        lockCalls.push(values);
+        return Promise.resolve([{ id: values[0] as number, currency: 'USD' }]);
       },
       transaction: {
         aggregate: () => {
@@ -385,9 +381,9 @@ describe('WalletService', () => {
         },
         create: () =>
           Promise.resolve({
-            id: 42,
-            accountFromId: 101,
-            accountToId: null,
+            id: 43,
+            accountFromId: 102,
+            accountToId: 101,
             amount: '10.00',
             status: 'COMPLETED',
             parentId: null,
@@ -396,23 +392,18 @@ describe('WalletService', () => {
       },
     };
     const prisma = {
-      $transaction: (fn: (client: unknown) => Promise<unknown>) => {
-        transactionCalls += 1;
-        if (transactionCalls === 1) {
-          return Promise.reject(conflict);
-        }
-        return fn(db);
-      },
+      $transaction: (fn: (client: unknown) => Promise<unknown>) => fn(db),
     } as unknown as PrismaService;
 
-    const result = await new WalletService(prisma).withdraw({
-      accountId: 101,
+    const result = await new WalletService(prisma).transfer({
+      fromAccountId: 102,
+      toAccountId: 101,
       amount: 10,
     });
 
-    expect(transactionCalls).toBe(2);
-    expect(result.id).toBe(42);
-    expect(result.amount).toBe(10);
+    expect(lockCalls).toEqual([[101], [102]]);
+    expect(result.accountFromId).toBe(102);
+    expect(result.accountToId).toBe(101);
   });
 
   it('rejects a withdrawal when available funds are insufficient', async () => {
@@ -424,9 +415,7 @@ describe('WalletService', () => {
       { _sum: { amount: '80.00' } },
     ];
     const db = {
-      account: {
-        findUnique: () => Promise.resolve({ id: 101 }),
-      },
+      $queryRaw: () => Promise.resolve([{ id: 101, currency: 'USD' }]),
       transaction: {
         aggregate: () => {
           const result = aggregates[aggregateCall];
